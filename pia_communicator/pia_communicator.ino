@@ -12,6 +12,13 @@
 #define IO_VIDEO_D6 6
 #define VIDEO_RDA 5
 #define VIDEO_DA 3
+// PHI2 (the 6502 clock, from expansion header P1 pin 2) wired to D8, used to time acknowledgments.
+#define PHI2_SYNC 8
+// Acknowledgment timing in Nano clocks (see rda_rise_synced()). 2 is the tested value; settings
+// that move the edge near PHI2's rising edge (10 was tested) lose characters.
+#define ACK_SYNC_NOPS 2
+#define STR2(x) #x  // turns ACK_SYNC_NOPS into text for the .rept in rda_rise_synced()
+#define STR(x) STR2(x)
 
 #define IO_KBD 1
 #define IO_KBD_D0 8
@@ -47,6 +54,67 @@ int buttonState = 0;        // current state of the button
 static volatile bool video_data_ready;
 static volatile bool keyboard_data_sent_ok;
 
+// rda_rise_synced() uses the port registers directly; these catch a pin change at compile time.
+static_assert(VIDEO_RDA == 5, "rda_rise_synced() drives D5 (PORTD5) directly");
+static_assert(PHI2_SYNC == 8, "rda_rise_synced() reads D8 (PINB0) directly");
+
+/**
+ * Raise RDA (the PIA's CB1, the acknowledgment edge) at a fixed point in the 6502's clock cycle.
+ * Needs PHI2 wired to D8 (PHI2_SYNC); without it, RDA is raised unsynced, as upstream did.
+ *
+ * The Nano's clock is unrelated to the 6502's. Unsynced, the acknowledgment edge sometimes landed
+ * on a PIA access while the 6502 sat in its BIT DSP busy loop, and the 6502's next write then made
+ * no DA edge, so that character never reached the Nano (about 1 in 5000 characters). Tests timing
+ * the edge against PHI2 (1 MHz, rising edges 1000 ns apart):
+ *   edge at 406-656 ns after PHI2 rises (around the falling edge) ... no losses
+ *   edge at 656-906 ns ............................................... no losses
+ *   edge at 906-1156 ns (across the next rising edge) ............... about 6x the unsynced rate
+ * So the edge must stay away from PHI2's rising edge. ACK_SYNC_NOPS 2 keeps it 344-406 ns from
+ * both rising edges, and because the rising edges are fixed by the clock, PHI2's duty cycle
+ * doesn't matter.
+ *
+ * Timing in Nano clocks (62.5 ns) from PHI2's rising edge: the input synchronizer shows the edge in
+ * PINB 0.5 to 1.5 clocks later, the 3-clock wait loop (sbis + rjmp) samples it up to 3 clocks after
+ * that, then sbis (2 when skipping) + ACK_SYNC_NOPS + sbi (2): RDA rises 4.5 + N to 8.5 + N
+ * clocks after the rising edge.
+ *
+ * RDA must be low on entry. The first two waits give up after 8 passes of 5 clocks (2.5 us),
+ * longer than any PHI2 half cycle (under 1 us at 1 MHz, whatever the duty cycle), so a running
+ * clock is always caught. Without the jumper the pull-up holds D8 high, the second wait gives up,
+ * and RDA is raised unsynced about 3 us late, about what upstream's digitalWrite() took. The last
+ * wait starts right after a falling edge, so it ends within half a cycle while the clock runs.
+ * Interrupts are off for at most about 6 us. The timing depends on the exact instructions, which
+ * is why this is assembly: C doesn't guarantee instruction counts.
+ */
+static void rda_rise_synced(void) {
+  uint8_t n1 = 8, n2 = 8;  // 8 passes each
+  uint8_t sreg = SREG;
+  cli();
+  asm volatile(
+    "1: sbic %[pin], %[bit]  \n\t"  // wait while PHI2 low (must see it high first)
+    "   rjmp 2f              \n\t"
+    "   dec %[n1]            \n\t"
+    "   brne 1b              \n\t"
+    "   rjmp 9f              \n\t"
+    "2: sbis %[pin], %[bit]  \n\t"  // wait while PHI2 high: the falling edge
+    "   rjmp 3f              \n\t"
+    "   dec %[n2]            \n\t"
+    "   brne 2b              \n\t"
+    "   rjmp 9f              \n\t"
+    "3: sbis %[pin], %[bit]  \n\t"  // PHI2 low: wait for the rising edge (3-clock loop)
+    "   rjmp 3b              \n\t"
+    "   .rept " STR(ACK_SYNC_NOPS) " \n\t"
+    "   nop                  \n\t"
+    "   .endr                \n\t"
+    "   sbi %[port], %[rda]  \n\t"
+    "9:                      \n\t"
+    : [n1] "+r" (n1), [n2] "+r" (n2)
+    : [pin] "I" (_SFR_IO_ADDR(PINB)), [bit] "I" (PINB0),
+      [port] "I" (_SFR_IO_ADDR(PORTD)), [rda] "I" (PORTD5));
+  PORTD |= _BV(PORTD5);  // no-op if already high; raises it if the waits timed out (no PHI2 on D8)
+  SREG = sreg;
+}
+
 static void on_video_data_ready(void) {
   digitalWrite(VIDEO_RDA, LOW);
   video_byte = bridge.readPort(IO_VIDEO) & 127;
@@ -60,11 +128,15 @@ static void on_keyboard_data_ack(void) {
 /**
  * We signal to the 6802/PIA that we are ready to accept
  * video data by a low-to-high transition on the VIDEO_RDA pin.
+ * Used by the idle watchdog in process_video() and the keyboard retry path in send_key().
  */
 static void signal_ready_for_video(void) {
+  // A character is in hand: acknowledging now would let the 6502 write the next one, and the
+  // interrupt would overwrite this one before process_video() sends it.
+  if (video_data_ready) return;
   digitalWrite(VIDEO_RDA, LOW);
-  delay(100);
-  digitalWrite(VIDEO_RDA, HIGH);
+  delayMicroseconds(20);  // the PIA only needs the edge (this was delay(100))
+  rda_rise_synced();
 }
 
 void setup() {
@@ -79,7 +151,7 @@ void setup() {
   Serial.print(".");
   digitalWrite(VIDEO_RDA, LOW);
   delay(2000);
-  digitalWrite(VIDEO_RDA, HIGH);
+  rda_rise_synced();
   Serial.println("\033[2J");
   delay(100);
   Serial.println("\033[f");
@@ -91,6 +163,7 @@ void configure_pins() {
   pinMode(VIDEO_DA, INPUT);
   pinMode(KBD_STROBE, OUTPUT);
   pinMode(VIDEO_RDA, OUTPUT);
+  pinMode(PHI2_SYNC, INPUT_PULLUP);  // pulled high if not wired, so rda_rise_synced() gives up
 
   // initialize the button pin as a input:
   pinMode(CLRSCR, INPUT);
@@ -149,6 +222,7 @@ String formatFilename(File entry) {
 
 void printDirectory(File dir, int numTabs) {
   int numFiles = 0;
+  int nextPause = 18;  // pause after every 18 listed files
   String fName;
   
   while (true) {
@@ -186,7 +260,11 @@ void printDirectory(File dir, int numTabs) {
     entry.close();
 
     //pause for long listings
-    if (numFiles > 0 && numFiles % 18 == 0) {
+    // This runs once per directory entry, but numFiles only counts the files that were listed.
+    // Upstream paused whenever numFiles was a multiple of 18, so after the 18th file every
+    // unlisted entry (directories, Mac "._" files, other extensions) paused again.
+    if (numFiles >= nextPause) {
+      nextPause += 18;
       Serial.println("Press any key...");
       Serial.flush();
       while(!Serial.available()) {
@@ -423,7 +501,10 @@ int resend_key(int c) {
   
   //we're skipping the rest of this process for now.  It seems to cause more troubles than it solves.
   if (!loading_file) {
-    signal_ready_for_video();
+    // No signal_ready_for_video() here: it acknowledged with nothing pending and stalled each
+    // keystroke 100 ms. The echo is acknowledged by process_video() like any other output (see
+    // the end of send_key()). Without that stall, keys go out about 10 ms apart, so text pasted
+    // into the terminal needs a per-character delay there (the stall paced it to about 10 keys/s).
     return 0;
   }
 
@@ -450,7 +531,7 @@ void delay_while_processing_video(int ms) {
   while (1) {
     process_video();
     uint32_t t_now = millis();
-    if (t_now >= t_start + ms) {
+    if (t_now - t_start >= (uint32_t)ms) {  // subtraction stays correct when millis() wraps
       break;
     }
   }
@@ -487,6 +568,7 @@ void send_key(int c) {
      * Just re-signal that we are ready.
      */
     signal_ready_for_video();
+    delay(100);  // keep the old pause between retries (it used to be inside signal_ready_for_video)
   }
 
   keyboard_data_sent_ok = false;
@@ -497,7 +579,10 @@ void send_key(int c) {
     delay_while_processing_video(delay_after_line_ms);
   }
   else {
-    delay(PIA_CHARACTER_DELAY);
+    // Process video while waiting: the 6502 won't read the next key until its echo of this one
+    // is acknowledged. Plain delay() lost keys when the firmware sends several in a row (the
+    // rubouts after CATALOG and TIMEOUT).
+    delay_while_processing_video(PIA_CHARACTER_DELAY);
   }
 }
 
@@ -529,9 +614,9 @@ char map_to_ascii(int c) {
   return c;
 }
 
-char send_ascii(char c) {
+void send_ascii(char c) {
   switch (c) {
-    case 0x0d: Serial.println(); /* Replace CR with LF */
+    case 0x0d: Serial.println(); /* Replace CR with CR LF */ break;
     default:
       Serial.print(c);
   }
@@ -539,11 +624,19 @@ char send_ascii(char c) {
 
 void process_video(void) {
   if (video_data_ready) {
-    video_data_ready = false;
     send_ascii(video_byte);
-    
+
     delay(VIDEO_CHARACTER_DELAY);
-    digitalWrite(VIDEO_RDA, HIGH);
+    // video_data_ready stays set until the character is sent, so signal_ready_for_video() can't
+    // acknowledge it early (the 6502 would write the next character over it). Clear it and
+    // acknowledge together, with interrupts off.
+    noInterrupts();
+    video_data_ready = false;
+    rda_rise_synced();
+    interrupts();
+    // Restart the watchdog count on every character. Upstream never reset it, so during long
+    // output the watchdog still fired now and then, acknowledging a character before it was sent.
+    countUp = -32767;
   } 
   else if (!loading_file) {
     countUp++;
