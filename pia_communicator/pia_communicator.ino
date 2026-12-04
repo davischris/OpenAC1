@@ -44,7 +44,6 @@ MCP23S17 bridge(&SPI, IO_SS, 0);
 File root;
 const int chipSelect = 4;
 String command;
-File firstFile;
 File myRecFile;
 int captureType;
 bool firstByte;
@@ -197,7 +196,7 @@ void show_directory() {
 }
 
 String formatFilename(File entry) {
-  char s[80];
+  char s[80] = "";  // stays empty for files that are neither .BIN nor .BAS (was uninitialized)
   char n[70];
   String tmp;
   int fileLen;
@@ -237,19 +236,6 @@ void printDirectory(File dir, int numTabs) {
       Serial.print('\t');
     }
     if (!entry.isDirectory()) {
-      if (numFiles == 0) {  //we have to do this goofy thing because the catalog will skip the first file after loading a program
-        if (firstFile.name() == "")
-          firstFile = entry;
-        else
-          if (firstFile.name() != entry.name()) {
-            fName = formatFilename(firstFile);
-            if (fName.charAt(0) == 'B' || fName.charAt(0) == 'I')
-            {
-              Serial.println(fName);
-              numFiles++;
-            }
-          }
-      }
       fName = formatFilename(entry);
       if (fName.charAt(0) == 'B' || fName.charAt(0) == 'I')
       {
@@ -374,8 +360,6 @@ void load_file(String filename, int start_line = -1, int end_line = -1) {
   myFile.rewindDirectory();
   myFile.close();
   loading_file = false;
-  if (firstFile.name() != "")              //we have to do this because some goofy thing makes the catalog listing stuck on whatever file was loaded
-    bool b = SD.exists(firstFile.name());
 }
 
 String getValue(String data, char separator, int index)
