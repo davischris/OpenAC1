@@ -32,9 +32,10 @@
 
 // Default delays (ms). Each can be changed at run time with the command shown, and the change is
 // saved in EEPROM (see load_settings()). LOAD ignores all three: each of its keys waits for the 6502
-// to read it, so it runs at full speed. Keys sent outside LOAD (typing, pasting) don't wait for the read. A long paste needs the terminal's own per-character
-// delay: at 38400 baud characters arrive faster than the Nano sends them on, and its 64-byte serial
-// buffer overflows (a KEYDELAY only slows the Nano further).
+// to read it, so it runs at full speed. Keys sent outside LOAD (typing, pasting) don't wait for the
+// read. A long paste needs the terminal's own per-character delay: at 38400 baud characters arrive
+// faster than the Nano sends them on, and its 64-byte serial buffer overflows (a KEYDELAY only slows
+// the Nano further).
 // Minimum time between characters sent to the video terminal (OUTDELAY). A real Apple-1 displayed
 // at most 60 characters per second (one per video frame, 16.7 ms); 16 is the closest whole value.
 #define VIDEO_CHARACTER_DELAY 16
@@ -61,7 +62,8 @@ struct saved_settings {
 // Saves the current delays. EEPROM.put() only writes the bytes that differ, so setting a delay to
 // the value it already has costs no write (each EEPROM byte is rated for 100,000 writes).
 static void save_settings(void) {
-  saved_settings s = { SETTINGS_MAGIC, delay_after_key_ms, delay_after_line_ms, delay_after_output_ms };
+  saved_settings s = { SETTINGS_MAGIC, delay_after_key_ms, delay_after_line_ms,
+                       delay_after_output_ms };
   EEPROM.put(SETTINGS_ADDR, s);
 }
 
@@ -420,7 +422,7 @@ File open_for_load(String filename, int start_line, int end_line) {
   return myFile;
 }
 
-// Sends a file opened by open_for_load() (all of it, or lines start_line to end_line), then closes it.
+// Sends a file opened by open_for_load(), all of it or lines start_line to end_line, then closes it.
 void load_file(File &myFile, int start_line, int end_line) {
   loading_file = true;
 
@@ -432,14 +434,24 @@ void load_file(File &myFile, int start_line, int end_line) {
   const char *name = myFile.name();
   int len = strlen(name);
   const char *ext = name + (len >= 4 ? len - 4 : len);  // last 4 characters ("" if shorter)
-  // A .BAS range selects by BASIC line number and adds those lines to the program in memory, so it
-  // enters BASIC with the warm start (E2B3), which keeps the program; E000 starts BASIC fresh and
-  // erases it. Upstream used E000 and counted lines of the file, so a range could also send the
-  // file's SCR, LOMEM= or HIMEM= line, which erase it too. Lines without a number are skipped.
+  // A full .BAS load replaces the program in memory, like LOAD in Applesoft or GW-BASIC: E000R
+  // starts BASIC from the monitor (at the BASIC prompt it's only a SYNTAX ERR), then SCR erases the
+  // program, as NEW would. Upstream sent only E000R, so a load from the BASIC prompt merged the file
+  // into the program already there unless the file began with its own SCR (most don't). SCR can't
+  // go first: the monitor would take its C as an address and R as "run".
+  // A .BAS range selects by BASIC line number and adds those lines to the program in memory, like
+  // GW-BASIC's MERGE: E2B3R re-enters BASIC from the monitor keeping the program (at the BASIC
+  // prompt it's a SYNTAX ERR, and the program stays). Upstream used E000R and counted lines of the
+  // file, so a range could also send the file's SCR. Lines without a number are skipped.
   bool by_number = false;
   if (strcasecmp(ext, ".bas") == 0) {
     by_number = (start_line != -1);
-    send_line(by_number ? "E2B3R" : "E000R");
+    if (by_number) {
+      send_line("E2B3R");
+    } else {
+      send_line("E000R");
+      send_line("SCR");
+    }
   } else if (strcasecmp(ext, ".bin") == 0) {
     send_line("CALL -151");
   }
@@ -454,6 +466,7 @@ void load_file(File &myFile, int start_line, int end_line) {
 
   int line_number = 1;
   char last = 0;
+  char last_sent = 13;  // a Return before anything is sent: an empty load needs no final Return
   // One Return per line ending, whether CR, LF, CRLF or LFCR: upstream sent a Return for each CR
   // and each LF, so CRLF files gave an empty prompt after every line, and BASIC stopped a program
   // the file RUNs ("STOPPED AT n") when it saw the second one as a key press.
@@ -509,13 +522,21 @@ void load_file(File &myFile, int start_line, int end_line) {
       // We are transmitting all lines ...
       send_key(ch);
       process_video();
+      last_sent = ch;
     }
     else if (line_number >= start_line && line_number <= end_line) {
       // We are transmitting only selected lines ...
       send_key(ch);
       process_video();
+      last_sent = ch;
     }
     last = ch;
+  }
+  if (last_sent != 13) {
+    // The last line sent had no line ending (the file's last line, e.g. STARTR8K.BAS): enter it.
+    // Upstream's extra Return after the file used to do this.
+    send_key(13);
+    process_video();
   }
   if (by_number && (sending || line_start && digit_count > 0)) {
     // The file's last line had no line ending: finish it like the others.
@@ -646,8 +667,9 @@ void pia_send(int c) {
           if (myFile) {
             load_file(myFile, start_line, end_line);
           }
-          // Don't send the typed Return after the file: the one above already ended the command line.
-          // Upstream sent it, and a program the file starts (CHESS.BIN's "300R") read it as input.
+          // Don't send the typed Return after the file: the one above already ended the command
+          // line. Upstream sent it, and a program the file starts (CHESS.BIN's "300R") read it as
+          // input.
           c = -1;
         } else if (delay_command(command, "KEYDELAY", delay_after_key_ms) ||
                    delay_command(command, "LINEDELAY", delay_after_line_ms) ||
