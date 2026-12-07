@@ -1,6 +1,7 @@
 #include <SPI.h>
 #include <MCP23S17.h>
 #include <SD.h>
+#include <EEPROM.h>
 
 #define KBD_INTERRUPT_ENABLE true
 #define KBD_SEND_TIMEOUT_MS 2000
@@ -29,9 +30,9 @@
 #define LED 13
 #define CLRSCR 6
 
-// Default delays (ms). Each can be changed at run time with the command shown. LOAD ignores all
-// three: each of its keys waits for the 6502 to read it, so it runs at full speed. Keys sent outside
-// LOAD (typing, pasting) don't wait for the read. A long paste needs the terminal's own per-character
+// Default delays (ms). Each can be changed at run time with the command shown, and the change is
+// saved in EEPROM (see load_settings()). LOAD ignores all three: each of its keys waits for the 6502
+// to read it, so it runs at full speed. Keys sent outside LOAD (typing, pasting) don't wait for the read. A long paste needs the terminal's own per-character
 // delay: at 38400 baud characters arrive faster than the Nano sends them on, and its 64-byte serial
 // buffer overflows (a KEYDELAY only slows the Nano further).
 // Minimum time between characters sent to the video terminal (OUTDELAY). A real Apple-1 displayed
@@ -45,6 +46,38 @@
 static int delay_after_line_ms = PIA_LINE_DELAY;
 static int delay_after_key_ms = PIA_CHARACTER_DELAY;
 static int delay_after_output_ms = VIDEO_CHARACTER_DELAY;
+
+// The delays as saved in EEPROM. SETTINGS_MAGIC marks a saved copy (a new Nano's EEPROM reads all
+// 0xFF); change it if this layout changes, so an older copy isn't misread.
+#define SETTINGS_ADDR 0
+#define SETTINGS_MAGIC 0xAC01
+struct saved_settings {
+  uint16_t magic;
+  int key_ms;
+  int line_ms;
+  int output_ms;
+};
+
+// Saves the current delays. EEPROM.put() only writes the bytes that differ, so setting a delay to
+// the value it already has costs no write (each EEPROM byte is rated for 100,000 writes).
+static void save_settings(void) {
+  saved_settings s = { SETTINGS_MAGIC, delay_after_key_ms, delay_after_line_ms, delay_after_output_ms };
+  EEPROM.put(SETTINGS_ADDR, s);
+}
+
+// Restores the delays saved by save_settings(), so they survive a reset (the Nano resets whenever
+// the terminal opens its serial port). Keeps the defaults if nothing valid is saved.
+static void load_settings(void) {
+  saved_settings s;
+  EEPROM.get(SETTINGS_ADDR, s);
+  if (s.magic != SETTINGS_MAGIC || s.key_ms < 0 || s.line_ms < 0 || s.output_ms < 0) {
+    return;
+  }
+  delay_after_key_ms = s.key_ms;
+  delay_after_line_ms = s.line_ms;
+  delay_after_output_ms = s.output_ms;
+}
+
 static uint32_t last_video_ack_us;  // when process_video() last acknowledged a character
 static volatile char video_byte;
 static bool loading_file;
@@ -175,6 +208,7 @@ void setup() {
   pinMode(LED, OUTPUT);
   Serial.begin(38400);
   command.reserve(COMMAND_MAX);
+  load_settings();
   // Bridge (and SPI) first: configure_pins() enables the video interrupt, which reads the bridge
   // over SPI. Before SPI.begin() that read waits forever for a transfer that never starts.
   configure_bridge();
@@ -212,7 +246,7 @@ void configure_pins() {
 void configure_bridge() {
   bridge.begin();
 
-  /* Configure video section 
+  /* Configure video section
   for (int i = IO_VIDEO_D0; i <= IO_VIDEO_D6; i++) {
     bridge.pinMode(i, INPUT);
   }*/
@@ -237,7 +271,7 @@ String formatFilename(File entry) {
   char n[70];
   String tmp;
   int fileLen;
-  
+
   tmp = entry.name();
   tmp.toUpperCase();
   tmp.toCharArray(n, tmp.length()+1);
@@ -260,7 +294,7 @@ void printDirectory(File dir, int numTabs) {
   int numFiles = 0;
   int nextPause = 18;  // pause after every 18 listed files
   String fName;
-  
+
   while (true) {
 
     File entry =  dir.openNextFile();
@@ -331,8 +365,9 @@ void send_line(const char *s) {
   process_video();
 }
 
-// Reads a line number in LOAD's range: digits only, 0-32767. An empty t gives if_empty.
-static bool parse_line_number(const String &t, int if_empty, int &out) {
+// Reads a LOAD line number or a delay: digits only, 0-32767. An empty t gives if_empty. out is
+// changed only on success.
+static bool parse_number(const String &t, int if_empty, int &out) {
   if (t.length() == 0) {
     out = if_empty;
     return true;
@@ -516,8 +551,8 @@ String getValue(String data, char separator, int index)
   return found>index ? data.substring(strIndex[0], strIndex[1]) : "";
 }
 
-// Handles "<name>" (show the value) and "<name> <ms>" (set it). Returns false if cmd isn't this
-// command. The value must be 0-32767 digits only; anything else leaves it unchanged, since a
+// Handles "<name>" (show the value) and "<name> <ms>" (set and save it). Returns false if cmd isn't
+// this command. The value must be 0-32767 digits only; anything else leaves it unchanged, since a
 // negative wait would stall for about 49 days.
 static bool delay_command(const String &cmd, const char *name, int &value) {
   int len = strlen(name);
@@ -533,12 +568,8 @@ static bool delay_command(const String &cmd, const char *name, int &value) {
   }
   String arg = cmd.substring(len + 1);
   arg.trim();
-  bool ok = arg.length() > 0 && arg.length() <= 5;
-  for (unsigned i = 0; ok && i < arg.length(); i++) {
-    ok = isDigit(arg.charAt(i));
-  }
-  if (ok && arg.toInt() <= 32767) {
-    value = arg.toInt();
+  if (arg.length() > 0 && parse_number(arg, 0, value)) {
+    save_settings();
     Serial.print(F(" CHANGED TO "));
     Serial.println(value);
   } else {
@@ -555,7 +586,7 @@ void pia_send(int c) {
 
   /* Output the actual keys as long as it's supported */
   if (c < 96) {
-    if (c == 13) { 
+    if (c == 13) {
       int cmdLen = command.length();
       //Serial.println("\rCommand: " + command);
       if (cmdLen > 6 && !command_too_long) {   //if it's short, we don't need to parse it.
@@ -589,14 +620,14 @@ void pia_send(int c) {
               int pos2 = s.indexOf(',');
               if (pos2 == -1) {
                 s.trim();
-                range_ok = s.length() > 0 && parse_line_number(s, 0, start_line);
+                range_ok = s.length() > 0 && parse_number(s, 0, start_line);
                 end_line = start_line;
               } else {
                 String e = s.substring(pos2 + 1); // end
                 s = s.substring(0, pos2);
                 s.trim();
                 e.trim();
-                range_ok = parse_line_number(s, 0, start_line) && parse_line_number(e, 32767, end_line);
+                range_ok = parse_number(s, 0, start_line) && parse_number(e, 32767, end_line);
               }
             }
             if (range_ok) {
@@ -735,8 +766,8 @@ void send_key(int c) {
       Serial.println(F("TOO MANY ATTEMPTS. SKIPPING CHARACTER."));
       break;
     }
-    /** 
-     * The 6802 might be stuck in a loop waiting to send us video 
+    /**
+     * The 6802 might be stuck in a loop waiting to send us video
      * data - as it might have missed our last 'ready for video'
      * signal.
      * Just re-signal that we are ready.
@@ -823,7 +854,7 @@ void process_video(void) {
     // Restart the watchdog count on every character. Upstream never reset it, so during long
     // output the watchdog still fired now and then, acknowledging a character before it was sent.
     countUp = -32767;
-  } 
+  }
   else if (!loading_file) {
     countUp++;
     if (countUp == 32767) {
