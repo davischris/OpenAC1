@@ -3,14 +3,11 @@
 #include <SD.h>
 #include <EEPROM.h>
 
-#define KBD_INTERRUPT_ENABLE true
 #define KBD_SEND_TIMEOUT_MS 2000
 
 #define IO_SS 10
 
 #define IO_VIDEO 0
-#define IO_VIDEO_D0 0
-#define IO_VIDEO_D6 6
 #define VIDEO_RDA 5
 #define VIDEO_DA 3
 // PHI2 (the 6502 clock, from expansion header P1 pin 2) wired to D8, used to time acknowledgments.
@@ -22,12 +19,8 @@
 #define STR(x) STR2(x)
 
 #define IO_KBD 1
-#define IO_KBD_D0 8
-#define IO_KBD_D6 14
-#define IO_KBD_DA 15
 #define KBD_READY 2
 #define KBD_STROBE 7    //was 4, needed to free up for sd module
-#define LED 13
 #define CLRSCR 6
 
 // Default delays (ms). Each can be changed at run time with the command shown, and the change is
@@ -89,15 +82,12 @@ File root;
 const int chipSelect = 4;
 // The line being typed, kept in case it's a Nano command (checked at Return). Every typed line goes
 // in here, BASIC included, and an Arduino String keeps its largest buffer, so it's reserved once at
-// COMMAND_MAX and never grows: a long line used to take the heap the SD library needs to open files
-// ("Could not open file", an empty CATALOG). The longest command, "LOAD 12345678.BAS 32767,32767",
-// is 29 characters; a longer line can't be a command.
+// COMMAND_MAX and never grows: a growing buffer would take the heap the SD library needs to open
+// files ("Could not open file", an empty CATALOG). The longest command,
+// "LOAD 12345678.BAS 32767,32767", is 29 characters; a longer line can't be a command.
 #define COMMAND_MAX 40
 String command;
 static bool command_too_long;
-File myRecFile;
-int captureType;
-bool firstByte;
 int countUp = -32767;
 int buttonState = 0;        // current state of the button
 
@@ -121,7 +111,7 @@ static_assert(PHI2_SYNC == 8, "rda_rise_synced() reads D8 (PINB0) directly");
 
 /**
  * Raise RDA (the PIA's CB1, the acknowledgment edge) at a fixed point in the 6502's clock cycle.
- * Needs PHI2 wired to D8 (PHI2_SYNC); without it, RDA is raised unsynced, as upstream did.
+ * Needs PHI2 wired to D8 (PHI2_SYNC); without it, RDA is raised unsynced.
  *
  * The Nano's clock is unrelated to the 6502's. Unsynced, the acknowledgment edge sometimes landed
  * on a PIA access while the 6502 sat in its BIT DSP busy loop, and the 6502's next write then made
@@ -142,8 +132,8 @@ static_assert(PHI2_SYNC == 8, "rda_rise_synced() reads D8 (PINB0) directly");
  * RDA must be low on entry. The first two waits give up after 8 passes of 5 clocks (2.5 us),
  * longer than any PHI2 half cycle (under 1 us at 1 MHz, whatever the duty cycle), so a running
  * clock is always caught. Without the jumper the pull-up holds D8 high, the second wait gives up,
- * and RDA is raised unsynced about 3 us late, about what upstream's digitalWrite() took. The last
- * wait starts right after a falling edge, so it ends within half a cycle while the clock runs.
+ * and RDA is raised unsynced about 3 us late. The last wait starts right after a falling edge, so
+ * it ends within half a cycle while the clock runs.
  * Interrupts are off for at most about 6 us. The timing depends on the exact instructions, which
  * is why this is assembly: C doesn't guarantee instruction counts.
  */
@@ -177,7 +167,8 @@ static void rda_rise_synced(void) {
 }
 
 static void on_video_data_ready(void) {
-  // A real character keeps DA high until we acknowledge it. DA already low means a false edge
+  // A real character keeps DA high until we acknowledge it (through capacitor C2, which held it for
+  // over 1 s when measured; see README.md). DA already low means a false edge
   // (measured: within 12 us of our acknowledgment, 18-30 per LOAD of CHECKERS.BAS); reading the
   // port then would print the last character again.
   if (digitalRead(VIDEO_DA) == LOW) {
@@ -206,10 +197,8 @@ static void on_keyboard_data_ack(void) {
  * character kept DA high (and the 6502 waiting) for over 1 s, longer than the watchdog's idle
  * time, so a missed character still shows as DA high when the watchdog looks.
  *
- * Upstream acknowledged blindly here (RDA low, 100 ms, high), which did nothing useful with nothing
- * pending and let a character arriving meanwhile be overwritten. A test build counted 375 watchdog
- * firings over idle time, typing, LIST, a running program and full and range LOADs, all with DA
- * low: this hasn't been seen to recover anything.
+ * A test build counted 375 watchdog firings over idle time, typing, LIST, a running program and
+ * full and range LOADs, all with DA low: this hasn't been seen to recover anything.
  */
 static void recover_missed_video(void) {
   noInterrupts();
@@ -220,7 +209,6 @@ static void recover_missed_video(void) {
 }
 
 void setup() {
-  pinMode(LED, OUTPUT);
   Serial.begin(38400);
   command.reserve(COMMAND_MAX);
   load_settings();
@@ -228,7 +216,6 @@ void setup() {
   // over SPI. Before SPI.begin() that read waits forever for a transfer that never starts.
   configure_bridge();
   configure_pins();
-  //output_status();
   Serial.println(F("\033[f"));
   Serial.print(F("."));
 
@@ -261,10 +248,6 @@ void configure_pins() {
 void configure_bridge() {
   bridge.begin();
 
-  /* Configure video section
-  for (int i = IO_VIDEO_D0; i <= IO_VIDEO_D6; i++) {
-    bridge.pinMode(i, INPUT);
-  }*/
   bridge.pinMode(7, INPUT_PULLUP);
 
   /* Configure keyboard section */
@@ -274,7 +257,6 @@ void configure_bridge() {
 }
 
 void show_directory() {
-  int numTabs = 0;
   Serial.println(F(" "));
   root = SD.open("/");
   printDirectory(root, 0);
@@ -282,7 +264,7 @@ void show_directory() {
 }
 
 String formatFilename(File entry) {
-  char s[80] = "";  // stays empty for files that are neither .BIN nor .BAS (was uninitialized)
+  char s[80] = "";  // stays empty for files that are neither .BIN nor .BAS
   char n[70];
   String tmp;
   int fileLen;
@@ -332,34 +314,19 @@ void printDirectory(File dir, int numTabs) {
     entry.close();
 
     //pause for long listings
-    // This runs once per directory entry, but numFiles only counts the files that were listed.
-    // Upstream paused whenever numFiles was a multiple of 18, so after the 18th file every
-    // unlisted entry (directories, Mac "._" files, other extensions) paused again.
+    // This runs once per directory entry, but numFiles only counts the files that were listed, so
+    // testing numFiles % 18 would pause again on every unlisted entry (directories, Mac "._" files,
+    // other extensions) after the 18th file.
     if (numFiles >= nextPause) {
       nextPause += 18;
       Serial.println(F("Press any key..."));
       Serial.flush();
       while(!Serial.available()) {
       }
-      int c = Serial.read();
+      Serial.read();
       Serial.flush();
     }
   }
-}
-
-void print_hex(byte value) {
-  print_hex(value, true);
-}
-
-void print_hex(byte value, bool newline) {
-  if (value <= 0xF) {
-    Serial.print(F("0x0"));
-  } else {
-    Serial.print(F("0x"));
-  }
-
-  if (newline) Serial.println(value, HEX);
-  else Serial.print(value, HEX);
 }
 
 void serial_receive() {
@@ -369,8 +336,7 @@ void serial_receive() {
   }
 }
 
-// Types s and a Return. (Upstream looped with for (auto x : "...") over the array, which also sent
-// the string's terminating NUL as a key.)
+// Types s and a Return (the string's characters only, not its terminating NUL).
 void send_line(const char *s) {
   for (; *s; s++) {
     send_key(*s);
@@ -407,9 +373,8 @@ static bool parse_number(const String &t, int if_empty, int &out) {
 
 // LOAD's first step, run before anything is sent to the 6502: starts the SD card and opens the file,
 // and prints what went wrong or which lines will be loaded. Nothing from the 6502 is in flight yet,
-// so each message gets a line of its own (upstream printed them after the command's rubouts and
-// Return, in the middle of BASIC's echo and prompt). Returns the open file, or a closed one on
-// failure.
+// so each message gets a line of its own instead of landing in the middle of BASIC's echo and
+// prompt. Returns the open file, or a closed one on failure.
 File open_for_load(String filename, int start_line, int end_line) {
   if (!SD.begin(chipSelect)) {
     Serial.println(F("initialize SD card failed"));
@@ -419,8 +384,8 @@ File open_for_load(String filename, int start_line, int end_line) {
     Serial.println(F("File does not exist."));
     return File();
   }
-  // Check the open before using myFile.name(): upstream checked after, and on a failed open the
-  // strlwr() in load_file() wrote through a bad pointer into low memory (the AVR's registers).
+  // Check the open here: load_file() uses myFile.name(), which isn't valid for a file that failed
+  // to open.
   File myFile = SD.open(filename);
   if (!myFile) {
     Serial.println(F("Could not open file ..."));
@@ -440,22 +405,21 @@ void load_file(File &myFile, int start_line, int end_line) {
   loading_file = true;
 
   //switch to BASIC or Wozmon based on the file extension
-  // No pause afterward (upstream waited 500 ms with a plain delay()): the file's first key waits
-  // until BASIC or the monitor has started and reads it.
-  // The extension is compared without changing the name: upstream lowercased the name's last 4
-  // characters in place, which for a name shorter than 4 wrote before the start of it.
+  // No pause afterward: the file's first key waits until BASIC or the monitor has started and
+  // reads it. ext is the name's last 4 characters (empty for a shorter name); the name itself
+  // isn't changed.
   const char *name = myFile.name();
   int len = strlen(name);
   const char *ext = name + (len >= 4 ? len - 4 : len);  // last 4 characters ("" if shorter)
   // A full .BAS load replaces the program in memory, like LOAD in Applesoft or GW-BASIC: E000R
   // starts BASIC from the monitor (at the BASIC prompt it's only a SYNTAX ERR), then SCR erases the
-  // program, as NEW would. Upstream sent only E000R, so a load from the BASIC prompt merged the file
-  // into the program already there unless the file began with its own SCR (most don't). SCR can't
-  // go first: the monitor would take its C as an address and R as "run".
+  // program, as NEW would. E000R alone, from the BASIC prompt, would merge the file into the
+  // program already there unless the file began with its own SCR (most don't). SCR can't go
+  // first: the monitor would take its C as an address and R as "run".
   // A .BAS range selects by BASIC line number and adds those lines to the program in memory, like
   // GW-BASIC's MERGE: E2B3R re-enters BASIC from the monitor keeping the program (at the BASIC
-  // prompt it's a SYNTAX ERR, and the program stays). Upstream used E000R and counted lines of the
-  // file, so a range could also send the file's SCR. Lines without a number are skipped.
+  // prompt it's a SYNTAX ERR, and the program stays). Counting lines of the file instead could send
+  // the file's SCR, which erases the program. Lines without a number are skipped.
   bool by_number = false;
   if (strcasecmp(ext, ".bas") == 0) {
     by_number = (start_line != -1);
@@ -480,9 +444,9 @@ void load_file(File &myFile, int start_line, int end_line) {
   int line_number = 1;
   char last = 0;
   char last_sent = 13;  // a Return before anything is sent: an empty load needs no final Return
-  // One Return per line ending, whether CR, LF, CRLF or LFCR: upstream sent a Return for each CR
-  // and each LF, so CRLF files gave an empty prompt after every line, and BASIC stopped a program
-  // the file RUNs ("STOPPED AT n") when it saw the second one as a key press.
+  // One Return per line ending, whether CR, LF, CRLF or LFCR. A Return for each CR and each LF
+  // would give CRLF files an empty prompt after every line, and BASIC would stop a program the
+  // file RUNs ("STOPPED AT n") on seeing the second one as a key press.
   char pair_end = 0;  // the LF or CR that would complete a CR/LF pair just started
   while (myFile.available()) {
     char ch = myFile.read();
@@ -547,7 +511,6 @@ void load_file(File &myFile, int start_line, int end_line) {
   }
   if (last_sent != 13) {
     // The last line sent had no line ending (the file's last line, e.g. STARTR8K.BAS): enter it.
-    // Upstream's extra Return after the file used to do this.
     send_key(13);
     process_video();
   }
@@ -566,23 +529,6 @@ void load_file(File &myFile, int start_line, int end_line) {
   myFile.rewindDirectory();
   myFile.close();
   loading_file = false;
-}
-
-String getValue(String data, char separator, int index)
-{
-  int found = 0;
-  int strIndex[] = {0, -1};
-  int maxIndex = data.length()-1;
-
-  for(int i=0; i<=maxIndex && found<=index; i++){
-    if(data.charAt(i)==separator || i==maxIndex){
-        found++;
-        strIndex[0] = strIndex[1]+1;
-        strIndex[1] = (i == maxIndex) ? i+1 : i;
-    }
-  }
-
-  return found>index ? data.substring(strIndex[0], strIndex[1]) : "";
 }
 
 // Handles "<name>" (show the value) and "<name> <ms>" (set and save it). Returns false if cmd isn't
@@ -614,23 +560,20 @@ static bool delay_command(const String &cmd, const char *name, int &value) {
 }
 
 void pia_send(int c) {
-  char ch;
-
   c = map_to_ascii(c);
 
   /* Output the actual keys as long as it's supported */
   if (c < 96) {
     if (c == 13) {
       int cmdLen = command.length();
-      //Serial.println("\rCommand: " + command);
-      if (cmdLen > 6 && !command_too_long) {   //if it's short, we don't need to parse it.
+      // The shortest command is "LOAD X" (6 characters).
+      if (cmdLen > 5 && !command_too_long) {
         command.trim();
         if (command == "CATALOG") {
           if (!SD.begin(chipSelect))
             Serial.println(F("initialize SD card failed"));
           else
             show_directory();
-          //send_key(27);
           for (int i = 0; i < cmdLen; i++) {
             send_key(95);
           }
@@ -638,40 +581,34 @@ void pia_send(int c) {
         } else if (command.startsWith("LOAD ", 0)) {
           Serial.println(F(""));
           String filename = command.substring(5);
-          filename.trim();  // extra spaces after LOAD made the name empty ("Bad line range.")
+          filename.trim();  // extra spaces after LOAD would otherwise make the name empty
           int start_line = -1, end_line = -1;
           File myFile;
-          if (filename) {
-            // The range works like Applesoft's LIST: "n" is line n alone, "n,m" lines n to m (none
-            // if m < n), "n," n to the end, ",m" the start to m. Upstream read it with toInt(), so a
-            // malformed range ("A,B") became "no range" and loaded the whole file; it's refused now.
-            // Upstream also turned an end at or before the start into start + 10.
-            bool range_ok = true;
-            int pos = filename.indexOf(' ');
-            if (pos != -1) {
-              String s = filename.substring(pos + 1); // start
-              filename = filename.substring(0, pos);
-              int pos2 = s.indexOf(',');
-              if (pos2 == -1) {
-                s.trim();
-                range_ok = s.length() > 0 && parse_number(s, 0, start_line);
-                end_line = start_line;
-              } else {
-                String e = s.substring(pos2 + 1); // end
-                s = s.substring(0, pos2);
-                s.trim();
-                e.trim();
-                range_ok = parse_number(s, 0, start_line) && parse_number(e, 32767, end_line);
-              }
-            }
-            if (range_ok) {
-              myFile = open_for_load(filename, start_line, end_line);
+          // The range works like Applesoft's LIST: "n" is line n alone, "n,m" lines n to m (none
+          // if m < n), "n," n to the end, ",m" the start to m. A malformed range ("A,B") is
+          // refused rather than loading the whole file.
+          bool range_ok = true;
+          int pos = filename.indexOf(' ');
+          if (pos != -1) {
+            String s = filename.substring(pos + 1); // start
+            filename = filename.substring(0, pos);
+            int pos2 = s.indexOf(',');
+            if (pos2 == -1) {
+              s.trim();
+              range_ok = s.length() > 0 && parse_number(s, 0, start_line);
+              end_line = start_line;
             } else {
-              Serial.println(F("Bad line range."));
+              String e = s.substring(pos2 + 1); // end
+              s = s.substring(0, pos2);
+              s.trim();
+              e.trim();
+              range_ok = parse_number(s, 0, start_line) && parse_number(e, 32767, end_line);
             }
           }
-          else {
-            Serial.println(F("You must specify a filename."));
+          if (range_ok) {
+            myFile = open_for_load(filename, start_line, end_line);
+          } else {
+            Serial.println(F("Bad line range."));
           }
           for (int i = 0; i < cmdLen; i++) {
             send_key(95);
@@ -681,8 +618,7 @@ void pia_send(int c) {
             load_file(myFile, start_line, end_line);
           }
           // Don't send the typed Return after the file: the one above already ended the command
-          // line. Upstream sent it, and a program the file starts (CHESS.BIN's "300R") read it as
-          // input.
+          // line, and a program the file starts (CHESS.BIN's "300R") would read it as input.
           c = -1;
         } else if (delay_command(command, "KEYDELAY", delay_after_key_ms) ||
                    delay_command(command, "LINEDELAY", delay_after_line_ms) ||
@@ -739,10 +675,9 @@ int resend_key(int c) {
 
   //we're skipping the rest of this process for now.  It seems to cause more troubles than it solves.
   if (!loading_file) {
-    // No acknowledgment here: upstream acknowledged with nothing pending and stalled each
-    // keystroke 100 ms. The echo is acknowledged by process_video() like any other output (see
-    // the end of send_key()). That stall also paced pasted text (about 10 keys/s); see the delay
-    // defaults for pasting now.
+    // No acknowledgment here: the echo is acknowledged by process_video() like any other output
+    // (see the end of send_key()). Typed and pasted keys don't wait for the 6502; see the delay
+    // defaults for pasting.
     return 0;
   }
 
@@ -753,8 +688,8 @@ int resend_key(int c) {
   uint32_t t_send = millis();
   while (!keyboard_data_sent_ok) {
     // Acknowledge output while waiting: the 6502 may be printing (an echo, a prompt, an error)
-    // before it reads this key. Upstream had this call commented out for "repeating characters
-    // on the video display"; those were false DA edges, now rejected in on_video_data_ready().
+    // before it reads this key. False DA edges, which would repeat a character, are rejected in
+    // on_video_data_ready().
     process_video();
     uint32_t t_now = millis();
     if (t_now - t_send >= KBD_SEND_TIMEOUT_MS) {
@@ -796,7 +731,7 @@ void send_key(int c) {
     }
     // KBD_READY is the PIA's CA2: it goes low when the 6502 reads the key and stays low until our
     // next strobe. Low here means the key was read and only that edge was missed; resending it
-    // (as upstream did) would type it twice.
+    // would type it twice.
     if (digitalRead(KBD_READY) == LOW) {
       break;
     }
@@ -809,7 +744,7 @@ void send_key(int c) {
     }
     // The 6502 might be stuck waiting to send us a character whose DA edge we missed.
     recover_missed_video();
-    delay(100);  // keep upstream's pause between retries (it was inside the old acknowledgment)
+    delay(100);  // pause between retries
   }
 
   digitalWrite(KBD_STROBE, LOW);
@@ -887,8 +822,7 @@ void process_video(void) {
     rda_rise_synced();
     interrupts();
     last_video_ack_us = micros();
-    // Restart the watchdog count on every character. Upstream never reset it, so during long
-    // output the watchdog still fired now and then, acknowledging a character before it was sent.
+    // Restart the watchdog count on every character, so it only fires once output has stopped.
     countUp = -32767;
   }
   else if (!loading_file) {
@@ -909,6 +843,5 @@ void loop() {
     Serial.println(F("\033[f"));
   }
   serial_receive();
-  // serial_transmit();
   process_video();
 }

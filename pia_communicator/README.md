@@ -14,8 +14,8 @@ of these commands, the Nano sends rubouts at Return so the 6502 discards it, the
 | `LINEDELAY [ms]` | Shows or sets the pause after each typed Return (default 0). |
 | `OUTDELAY [ms]` | Shows or sets the minimum time between output characters (default 16, about the Apple-1's 60 characters per second). |
 
-The delays take 0-32767 and are saved in EEPROM, so they survive a reset. LOAD ignores all three:
-each key it sends waits for the 6502 to read it.
+The delays take 0-32767 and are saved in EEPROM, so they survive a reset. The keys LOAD sends from
+the file ignore all three: each waits for the 6502 to read it.
 
 ### LOAD
 
@@ -28,8 +28,8 @@ each key it sends waits for the 6502 to read it.
 - A range load enters BASIC with the warm start `E2B3R`, which keeps the program but needs BASIC
   to have been started already. After power-on, or after running a machine-language program, start
   BASIC first (`E000R` or a full load).
-- A `.BIN` load starts the monitor (`CALL -151`) and types the file. A `.BIN` range counts lines of
-  the file, not addresses. Lines that start with `:` store at the monitor's current address, so if
+- A `.BIN` load starts the monitor (`CALL -151`) and types the file. A `.BIN` range counts the
+  file's non-blank lines, not addresses. Lines that start with `:` store at the monitor's current address, so if
   the range skips the line that sets the address, its bytes go wherever the monitor already was.
 - Apple-1 BASIC drops a line longer than 128 characters (it prints `\`); LOAD sends it anyway.
 
@@ -66,8 +66,7 @@ rising edges (`rda_rise_synced()`, `ACK_SYNC_NOPS`). That doesn't depend on PHI2
 ### Without the wire
 
 D8's pull-up holds it high, the sketch's wait for a PHI2 edge gives up after 2.5 µs, and RDA is
-raised unsynchronized about 3 µs late, about as the original sketch did. Everything works, but the
-occasional lost character comes back.
+raised unsynchronized about 3 µs late. Everything works, but about 1 character in 5000 can be lost.
 
 ## The DA signal and capacitor C2
 
@@ -123,9 +122,8 @@ Neither failure has been seen.
   only when no character is held, DA is high, and at least 100 µs have passed since the last
   acknowledgment. The measured hold time (over 1 s) is longer than the watchdog's idle time (about
   half a second), so a missed character still shows as DA high when it looks.
-- On a board whose DA drifted upward while idle, the 6502 would freeze, as it would with the
-  original firmware. With this firmware the last character would also repeat about every half
-  second.
+- On a board whose DA drifted upward while idle, the 6502 would freeze, and the last character
+  would repeat about every half second.
 
 ### Optional: bridging C2
 
