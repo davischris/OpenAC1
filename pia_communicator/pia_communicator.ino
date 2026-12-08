@@ -193,17 +193,30 @@ static void on_keyboard_data_ack(void) {
 }
 
 /**
- * We signal to the 6802/PIA that we are ready to accept
- * video data by a low-to-high transition on the VIDEO_RDA pin.
- * Used by the idle watchdog in process_video() and the keyboard retry path in send_key().
+ * Recovers a character whose DA edge was missed: the 6502 has written one (DA high) but the
+ * interrupt never took it. on_video_data_ready() reads it only if DA is high, and process_video()
+ * then sends and acknowledges it as usual. Nothing is acknowledged here, so a character can't be
+ * acknowledged before it's sent. Skipped while a character is held (DA is high for that one) and
+ * within 100 us of our last acknowledgment (DA may not have fallen yet, and the character just
+ * sent would be read again). Used by the idle watchdog in process_video() and the keyboard retry
+ * path in send_key().
+ *
+ * DA reaches PB7 and the Nano through a 10 nF series capacitor (C2), so it holds its level only as
+ * long as the capacitor's charge does. Measured on an MC6821P board running for a day: a held
+ * character kept DA high (and the 6502 waiting) for over 1 s, longer than the watchdog's idle
+ * time, so a missed character still shows as DA high when the watchdog looks.
+ *
+ * Upstream acknowledged blindly here (RDA low, 100 ms, high), which did nothing useful with nothing
+ * pending and let a character arriving meanwhile be overwritten. A test build counted 375 watchdog
+ * firings over idle time, typing, LIST, a running program and full and range LOADs, all with DA
+ * low: this hasn't been seen to recover anything.
  */
-static void signal_ready_for_video(void) {
-  // A character is in hand: acknowledging now would let the 6502 write the next one, and the
-  // interrupt would overwrite this one before process_video() sends it.
-  if (video_data_ready) return;
-  digitalWrite(VIDEO_RDA, LOW);
-  delayMicroseconds(20);  // the PIA only needs the edge (this was delay(100))
-  rda_rise_synced();
+static void recover_missed_video(void) {
+  noInterrupts();
+  if (!video_data_ready && micros() - last_video_ack_us >= 100) {
+    on_video_data_ready();
+  }
+  interrupts();
 }
 
 void setup() {
@@ -726,7 +739,7 @@ int resend_key(int c) {
 
   //we're skipping the rest of this process for now.  It seems to cause more troubles than it solves.
   if (!loading_file) {
-    // No signal_ready_for_video() here: it acknowledged with nothing pending and stalled each
+    // No acknowledgment here: upstream acknowledged with nothing pending and stalled each
     // keystroke 100 ms. The echo is acknowledged by process_video() like any other output (see
     // the end of send_key()). That stall also paced pasted text (about 10 keys/s); see the delay
     // defaults for pasting now.
@@ -781,6 +794,12 @@ void send_key(int c) {
     if (rc == 0) {
       break; // succeeded
     }
+    // KBD_READY is the PIA's CA2: it goes low when the 6502 reads the key and stays low until our
+    // next strobe. Low here means the key was read and only that edge was missed; resending it
+    // (as upstream did) would type it twice.
+    if (digitalRead(KBD_READY) == LOW) {
+      break;
+    }
     // If we did not receive an acknowledgement that the character
     // was read, try again. Maybe the PIA or 6802 just missed the
     // relevant transition.
@@ -788,14 +807,9 @@ void send_key(int c) {
       Serial.println(F("TOO MANY ATTEMPTS. SKIPPING CHARACTER."));
       break;
     }
-    /**
-     * The 6802 might be stuck in a loop waiting to send us video
-     * data - as it might have missed our last 'ready for video'
-     * signal.
-     * Just re-signal that we are ready.
-     */
-    signal_ready_for_video();
-    delay(100);  // keep the old pause between retries (it used to be inside signal_ready_for_video)
+    // The 6502 might be stuck waiting to send us a character whose DA edge we missed.
+    recover_missed_video();
+    delay(100);  // keep upstream's pause between retries (it was inside the old acknowledgment)
   }
 
   digitalWrite(KBD_STROBE, LOW);
@@ -865,9 +879,9 @@ void process_video(void) {
       while (micros() - last_video_ack_us < wait_us) {
       }
     }
-    // video_data_ready stays set until the character is sent, so signal_ready_for_video() can't
-    // acknowledge it early (the 6502 would write the next character over it). Clear it and
-    // acknowledge together, with interrupts off.
+    // video_data_ready stays set until the character is sent: DA stays high until the
+    // acknowledgment, and with the flag clear recover_missed_video() would read the character
+    // again. Clear it and acknowledge together, with interrupts off.
     noInterrupts();
     video_data_ready = false;
     rda_rise_synced();
@@ -880,7 +894,7 @@ void process_video(void) {
   else if (!loading_file) {
     countUp++;
     if (countUp == 32767) {
-      signal_ready_for_video();
+      recover_missed_video();
       countUp = -32767;
     }
   }
