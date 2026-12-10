@@ -39,6 +39,23 @@ Keys typed or pasted outside LOAD don't wait for the 6502 to read them. A long p
 terminal's own per-character delay: at 38400 baud characters arrive faster than the Nano sends them
 on, and its 64-byte serial buffer overflows. KEYDELAY only slows the Nano further.
 
+### OUTDELAY 0 and the VGA terminal
+
+With OUTDELAY 0 the Nano sends output at the full 38400 baud (about 3800 characters per second)
+for as long as the 6502 keeps printing. The Nano itself loses nothing: when its send buffer is
+full, it waits, and so does the 6502. The on-board VGA terminal (PIC32Terminal) can't draw a
+continuous stream that fast: its main loop takes one character per pass and scrolls the whole
+screen buffer in software at each new line. The backlog collects in its receive buffer, which has
+no full check and no flow control. When it fills, the write position catches up with the read
+position, the buffer looks empty, and everything waiting in it is discarded at once: 1020
+characters with 36 lines, 9660 with 24.
+
+Seen with `10 PRINT "APPLE 1 ";` / `20 GOTO 10`: about ten lines line up, then about ten are
+shifted by 4 characters (`E 1 APPLE 1 ... APPL`), back and forth. Each overflow drops 1020
+characters, and 1020 = 127 x 8 + 4, so with an 8-character pattern each loss shows as a 4-character
+shift. With OUTDELAY 1 or more, output stays at or below 1000 characters per second, which the
+terminal keeps up with; no losses were seen at 1 and up.
+
 ## Board modification: PHI2 to Nano D8
 
 This sketch expects one added wire: from expansion header P1 pin 2 (PHI2, the 6502 clock) to Nano
